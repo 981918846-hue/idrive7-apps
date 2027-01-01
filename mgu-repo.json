@@ -14,6 +14,8 @@
     "build": {
       "python": "kit/tools/build.py",
       "args": [
+        "--language",
+        "zh-CN",
         "{id}"
       ],
       "sdk": "oap-sdk",

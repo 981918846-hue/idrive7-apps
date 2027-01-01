@@ -22,7 +22,8 @@ const fs = require('fs');
 
 const ICAM = 'de.bmw.infotainment.video.cameraproxy.ICAM2Proxy';
 const SOCK = process.env.SIDEVIEW_CAM_SOCK || '/dev/shm/amn-sideview-cam/ctl.sock';
-const VIEW = { left: 3, right: 4, front: 1 };   // 0.3.1: front = the 360 system's front camera, without a signal
+const VIEW = { left: 3, right: 4, front: 1 };
+const viewOf = (w) => (w && w.indexOf('view:') === 0 ? Number(w.slice(5)) : VIEW[w]);   // probe: raw perspective numbers   // 0.3.1: front = the 360 system's front camera, without a signal
 const WIRE = { CLIENT_INDIRECT: 1, DR_STANDBY: 50, DR_ACTIVE: 51, MODE_MOSAIK: 50 };
 const RECONNECT_MS = 5000, ATTACH_RETRY_MS = 10000;
 // 0.5.2: the camera unit confirms a view in about 0.1 s (currentState). It restarts itself when the car is switched
@@ -88,7 +89,7 @@ class Camera {
         if (!this.enabled()) side = null;
         if (side === this.want) return;
         this.want = side;
-        this.log.info('camera: ' + (side ? 'want ' + side + ' (view ' + VIEW[side] + ')' : 'none'));
+        this.log.info('camera: ' + (side ? 'want ' + side + ' (view ' + viewOf(side) + ')' : 'none'));
         this._cluster();
         if (side) this.onAt = Date.now();
         this._ask();
@@ -135,7 +136,7 @@ class Camera {
         if (want === this.asked) return;
         // standby only after a side was asked: nothing is sent at start, and nothing while BMW's camera screen has the unit
         if (!want && (this.asked === undefined || this.asked === null || this.parking())) { this.asked = null; return; }
-        const view = want ? VIEW[want] : (VIEW[this.asked] || 3);
+        const view = want ? viewOf(want) : (viewOf(this.asked) || 3);
         const app = want ? 'DR_ACTIVE' : 'DR_STANDBY';
         const st = (a, m) => ({ cookie: this.cookie, desiredState: { application: a, mode: m, perspective: view } });
         this.asking = true;
@@ -153,7 +154,7 @@ class Camera {
         const v = this.stateRaw;
         if (!v || typeof v !== 'object') return false;
         const p = Number(v.perspective);
-        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && (p === 1 || p === 3 || p === 4);
+        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && (p === 1 || p === 3 || p === 4 || (this.want && this.want.indexOf('view:') === 0 && p === viewOf(this.want)));
     }
     /** 0.5.4: the cluster picture on while a side is wanted and the unit shows one of our views (off after MISMATCH_MS
      *  of anything else, so a switch between our views never blanks it). */
@@ -173,7 +174,7 @@ class Camera {
     _confirmed() {
         const v = this.stateRaw;
         if (!v || typeof v !== 'object' || !this.asked) return false;
-        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && Number(v.perspective) === VIEW[this.asked];
+        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && Number(v.perspective) === viewOf(this.asked);
     }
     /** 0.5.2: a view not confirmed in CONFIRM_MS is asked again; ASK_TRIES of those and the claim is made afresh. */
     _confirm() {
@@ -316,7 +317,7 @@ class Camera {
             'Camera tool: ' + (this.sockUp ? 'connected · ' + (this.tool ? this.tool.state + (this.tool.reason ? ' (' + this.tool.reason + ')' : '') : 'no status yet') : (this.sockErr || 'connecting')),
             'Camera unit: ' + (this.px ? 'connected' : this.pxErr || 'connecting') + ' · ' + (this.ready || '?'),
             'Attached: ' + (this.cookie !== null ? 'cookie ' + this.cookie : this.attachErr || (this.attaching ? 'attaching' : 'no')),
-            'Asked: ' + (this.asked ? this.asked + ' (view ' + VIEW[this.asked] + ')' : this.asked === null ? 'standby' : '-') + (this.askErr ? ' · ' + this.askErr : ''),
+            'Asked: ' + (this.asked ? this.asked + ' (view ' + viewOf(this.asked) + ')' : this.asked === null ? 'standby' : '-') + (this.askErr ? ' · ' + this.askErr : ''),
             'Unit now: ' + (this.state || '-') + (this.stream ? ' · ' + this.stream : ''),
         ];
     }
@@ -325,7 +326,7 @@ class Camera {
         if (this.timer) { clearInterval(this.timer); this.timer = null; }
         let p = Promise.resolve();
         if (this.cookie !== null && this.px && this.asked) {
-            const c = this.cookie, view = VIEW[this.asked] || 1;
+            const c = this.cookie, view = viewOf(this.asked) || 1;
             const st = (a, m) => ({ cookie: c, desiredState: { application: a, mode: m, perspective: view } });
             p = this._call('changeState', st('DR_STANDBY', 'MODE_MOSAIK'), st(WIRE.DR_STANDBY, WIRE.MODE_MOSAIK)).catch(() => null);
         }

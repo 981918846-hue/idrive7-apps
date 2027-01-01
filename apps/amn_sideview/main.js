@@ -36,7 +36,7 @@ const G = require('./kit/gauges');
 const fonts = require('./kit/fonts');
 const pack = require('./kit/pack');
 
-const VERSION = '0.5.4';
+const VERSION = '0.5.6-probe';
 const W = 1600, H = 520;
 const LIGHT = ['de.bmw.infotainment.vehicle.Vehicle2', '1', 'statusLightStatus'];
 const BODY_LIGHT = ['de.bmw.body.Light', '1', ['StatusFunctionsIndicators', 'StatusFunctionsIndicators2']];
@@ -127,7 +127,7 @@ mgu.run({
             };
             let toast = null;
             const say = (text, ms) => { toast = { text: text, until: Date.now() + (ms || 4000) }; };
-            let page = 'main', cams = null, sigs = null, test = null, light = { state: 'connecting', n: 0, at: 0 };
+            let page = 'main', cams = null, sigs = null, test = null, probe = null, light = { state: 'connecting', n: 0, at: 0 };
 
             /* ---------- the car's light status ---------- */
             if (ctx.signals && ctx.signals.watch) {
@@ -179,10 +179,10 @@ mgu.run({
                 if (side !== lastSide) { log.info('side: ' + (side || 'none')); lastSide = side; }
                 // 0.3.1: no side signalled -> the front camera, if Settings say so (never during hazards)
                 const idle = !side && camOn() && settings.get('front') !== false && ready() && !hazards(now);
-                cam.set(side || (idle ? 'front' : null));
+                cam.set(probe !== null ? 'view:' + probe : side || (idle ? 'front' : null));   // probe holds its view
                 const nt = !camOn() ? 'Camera off in Settings' : cam.view().kind === 'error' ? cam.view().text : 'Camera starting...';
                 if (nt !== camText) { camText = nt; panel.drawn = null; }
-                panel.show(side, !!side && cam.showing());
+                panel.show(probe !== null ? null : side, !!side && cam.showing());
             }), TICK_MS);
             // 0.5.1: a Store update or the app manager stops the app with SIGTERM, which ends Node without its 'exit'
             // work: the camera claim stayed asking its view. Give it back first (2 s at most), then end.
@@ -234,8 +234,8 @@ mgu.run({
             try {
                 const dirs = [path.join(__dirname, 'fonts'), path.join(__dirname, 'data', 'fonts')];
                 const src = pack.open(fs.existsSync(dirs[0] + '.pack') || fs.existsSync(dirs[0]) ? dirs[0] : dirs[1]);
-                if (fonts.register('cl_bold', src.json('cl_bold.json'))) B = { font: 'cl_bold', literal: true };
-                if (fonts.register('cl_med', src.json('cl_med.json'))) M = { font: 'cl_med', literal: true };
+                if (fonts.register('cl_bold', src.json('cl_bold.json'))) B = { font: 'cl_bold' };
+                if (fonts.register('cl_med', src.json('cl_med.json'))) M = { font: 'cl_med' };
             } catch (e) { log.warn('fonts: ' + e.message); }
             const btn = (cv, key, x, y, w, h, fn, r) => FS.button(cv, key, x, y, w, h, guard(key, fn), { r: r != null ? r : 16, slop: 4 });
             const DOT = { on: C.green, wait: C.amber, off: C.grey, error: C.red };
@@ -337,6 +337,19 @@ mgu.run({
                     cv.text(t[1], bx + pw / 2, by + 33, 20, C.text, Object.assign({ align: 'center' }, B));
                     btn(cv, 'test_' + t[0], bx, by, pw, 52, () => testSide(t[0]), 26);
                 });
+                // probe: raw perspective numbers, held until another or Off
+                cv.text('探针视角（点一个保持，点关闭退出）', rx, by + 104, 18, C.amber, B);
+                [0, 1, 2, 3, 4, 5, 6, 7].forEach((n, k) => {
+                    const bx = rx + k * 62, on = probe === n;
+                    cv.roundRect(bx, by + 116, 54, 48, 14, on ? C.accent : C.pill);
+                    cv.text(String(n), bx + 27, by + 146, 22, C.text, Object.assign({ align: 'center' }, B));
+                    btn(cv, 'probe_' + n, bx, by + 116, 54, 48, () => { probe = n; say('探针视角 ' + n + '：看仪表和中控画面，拍下来'); log.info('probe view ' + n); }, 14);
+                });
+                const obx = rx + 8 * 62;
+                cv.roundRect(obx, by + 116, 76, 48, 14, probe === null ? C.pill : C.red);
+                cv.text('关闭', obx + 38, by + 146, 20, C.text, Object.assign({ align: 'center' }, B));
+                btn(cv, 'probe_off', obx, by + 116, 76, 48, () => { probe = null; say('探针已关闭'); }, 14);
+                if (probe !== null) cv.text('当前探针视角：' + probe + '（车辆检查页看 Unit now）', rx, by + 184, 18, C.amber, M);
                 cv.text(fit(cv, 'Left signal: left camera  ·  right: right  ·  none: front  ·  hazards: nothing', 18, rw, M), rx, by + 88, 18, C.dim, M);
                 const pv = panel.view(), cvw = cam.view();
                 chips(cv, x0, Ar.bottom - 46, Ar.right, [
