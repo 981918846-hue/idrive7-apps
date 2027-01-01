@@ -443,22 +443,55 @@ std::atomic<int64_t> g_view_at{0};
 struct FusionCache { std::vector<uint8_t> side, rear; int64_t side_at = 0, rear_at = 0; uint32_t w = 0, h = 0; };
 FusionCache g_fusion;              /* decode thread only (on_frame) */
 
+/* Seam invisibility: a wide (30% of width) smoothstep feather, the rear picture
+ * gain/offset-matched to the side picture over the overlap band (per plane, so
+ * brightness and colour agree at the seam), and a vertical shift searched over
+ * the overlap band so the horizon/ground line lines up. Shift and gains are
+ * smoothed frame to frame so the seam does not pump. The seam sits at 62%/38%
+ * where both views see mostly road/shoulder (low detail). */
+struct FusionMatch { int shift = 0; int gain[3] = {256, 256, 256}; int off[3] = {0, 0, 0}; bool init = false; };
+FusionMatch g_match;
+
 void composite_plane(const uint8_t *side_p, const uint8_t *rear_p, uint8_t *dst,
-                     uint32_t pw, uint32_t ph, bool side_left, uint32_t pitch = 0)
+                     uint32_t pw, uint32_t ph, bool side_left, uint32_t pitch,
+                     int shift, int gain, int off)
 {
-    if (!pitch) pitch = pw;
     const uint32_t seam = side_left ? pw * 62 / 100 : pw * 38 / 100;
-    const uint32_t feather = pw / 10 > 8 ? pw / 10 : 8;
+    const uint32_t feather = pw * 30 / 100 > 16 ? pw * 30 / 100 : 16;
     for (uint32_t y = 0; y < ph; y++) {
+        int ry = (int)y + shift;
+        ry = ry < 0 ? 0 : ry >= (int)ph ? (int)ph - 1 : ry;
         for (uint32_t x = 0; x < pw; x++) {
-            /* weight of the side picture: 1 on its side of the seam, 0 past the feather */
             int d = side_left ? (int)seam - (int)x : (int)x - (int)seam;
-            int wside = d >= (int)feather / 2 ? 256 : d <= -(int)feather / 2 ? 0
-                        : (d + (int)feather / 2) * 256 / (int)feather;
-            const uint8_t a = side_p[y * pitch + x], b = rear_p[y * pitch + x];
+            int wside;
+            if (d >= (int)feather / 2) wside = 256;
+            else if (d <= -(int)feather / 2) wside = 0;
+            else {
+                int t = (d + (int)feather / 2) * 256 / (int)feather;   /* 0..256 */
+                wside = t * t * (768 - 2 * t) >> 16;                    /* smoothstep */
+            }
+            int a = side_p[y * pitch + x];
+            int b = (rear_p[ry * pitch + x] * gain >> 8) + off;
+            b = b < 0 ? 0 : b > 255 ? 255 : b;
             dst[y * pitch + x] = (uint8_t)((a * wside + b * (256 - wside)) >> 8);
         }
     }
+}
+
+/* Mean of a plane over the overlap band (sampled), rear rows shifted. */
+double band_mean(const uint8_t *p, uint32_t pw, uint32_t ph, uint32_t pitch, bool side_left, int shift)
+{
+    const uint32_t seam = side_left ? pw * 62 / 100 : pw * 38 / 100;
+    const uint32_t feather = pw * 30 / 100;
+    uint32_t x0 = seam > feather / 2 ? seam - feather / 2 : 0;
+    uint32_t x1 = seam + feather / 2 < pw ? seam + feather / 2 : pw;
+    double sum = 0; long n = 0;
+    for (uint32_t y = 0; y < ph; y += 4) {
+        int ry = (int)y + shift;
+        if (ry < 0 || ry >= (int)ph) continue;
+        for (uint32_t x = x0; x < x1; x += 4) { sum += p[ry * pitch + x]; n++; }
+    }
+    return n ? sum / n : 128.0;
 }
 
 void apply_fusion(std::vector<uint8_t> *atlas, uint32_t w, uint32_t h)
@@ -467,11 +500,11 @@ void apply_fusion(std::vector<uint8_t> *atlas, uint32_t w, uint32_t h)
         return;
     const int view = g_view.load(), side = g_side.load();
     const int64_t now = cld::now_ms();
-    if (view == 0 || side == 0) { g_fusion.side.clear(); g_fusion.rear.clear(); return; }
+    if (view == 0 || side == 0) { g_fusion.side.clear(); g_fusion.rear.clear(); g_match.init = false; return; }
     if (now - g_view_at.load() < 150)
         return;   /* transition frames after a view switch are not tagged yet */
     if (g_fusion.w != w || g_fusion.h != h) {
-        g_fusion.side.clear(); g_fusion.rear.clear(); g_fusion.w = w; g_fusion.h = h;
+        g_fusion.side.clear(); g_fusion.rear.clear(); g_fusion.w = w; g_fusion.h = h; g_match.init = false;
     }
     if (view == 3) { g_fusion.rear = *atlas; g_fusion.rear_at = now; }
     else { g_fusion.side = *atlas; g_fusion.side_at = now; }
@@ -482,10 +515,46 @@ void apply_fusion(std::vector<uint8_t> *atlas, uint32_t w, uint32_t h)
     const bool side_left = side == 1;
     uint8_t *dst = atlas->data();
     const uint8_t *sp = g_fusion.side.data(), *rp = g_fusion.rear.data();
-    composite_plane(sp, rp, dst, w, h, side_left);                       /* Y */
     const size_t coff = (size_t)w * h;
-    composite_plane(sp + coff, rp + coff, dst + coff, w / 2, h / 2, side_left, w);          /* U */
-    composite_plane(sp + coff + w / 2, rp + coff + w / 2, dst + coff + w / 2, w / 2, h / 2, side_left, w); /* V */
+    /* vertical alignment: shift minimising mean abs diff in the Y overlap band */
+    int best_shift = g_match.shift; double best_err = 1e18;
+    const uint32_t seam = side_left ? w * 62 / 100 : w * 38 / 100;
+    const uint32_t feather = w * 30 / 100;
+    uint32_t x0 = seam > feather / 2 ? seam - feather / 2 : 0;
+    uint32_t x1 = seam + feather / 2 < w ? seam + feather / 2 : w;
+    for (int sh = -48; sh <= 48; sh += 4) {
+        double err = 0; long n = 0;
+        for (uint32_t y = 48; y + 48 < h; y += 8)
+            for (uint32_t x = x0; x < x1; x += 8) {
+                int d = (int)sp[y * w + x] - (int)rp[(y + sh) * w + x];
+                err += d < 0 ? -d : d; n++;
+            }
+        if (n && err / n < best_err) { best_err = err / n; best_shift = sh; }
+    }
+    if (!g_match.init) { g_match.shift = best_shift; }
+    else g_match.shift += (best_shift - g_match.shift) / 4;   /* smoothed */
+    const int shift = g_match.shift;
+    /* per-plane gain/offset matching of rear to side over the overlap band */
+    const uint8_t *splanes[3] = {sp, sp + coff, sp + coff + w / 2};
+    const uint8_t *rplanes[3] = {rp, rp + coff, rp + coff + w / 2};
+    uint32_t pws[3] = {w, w / 2, w / 2}, phs[3] = {h, h / 2, h / 2};
+    for (int i = 0; i < 3; i++) {
+        double ms = band_mean(splanes[i], pws[i], phs[i], w, side_left, 0);
+        double mr = band_mean(rplanes[i], pws[i], phs[i], w, side_left, i == 0 ? shift : shift / 2);
+        int gain = mr > 8 ? (int)(ms * 256 / mr) : 256;
+        gain = gain < 192 ? 192 : gain > 340 ? 340 : gain;   /* clamp: never wild */
+        int off = (int)(ms - mr * gain / 256);
+        off = off < -32 ? -32 : off > 32 ? 32 : off;
+        if (!g_match.init) { g_match.gain[i] = gain; g_match.off[i] = off; }
+        else {
+            g_match.gain[i] += (gain - g_match.gain[i]) / 4;
+            g_match.off[i] += (off - g_match.off[i]) / 4;
+        }
+    }
+    g_match.init = true;
+    composite_plane(sp, rp, dst, w, h, side_left, w, shift, g_match.gain[0], g_match.off[0]);
+    composite_plane(sp + coff, rp + coff, dst + coff, w / 2, h / 2, side_left, w, shift / 2, g_match.gain[1], g_match.off[1]);
+    composite_plane(sp + coff + w / 2, rp + coff + w / 2, dst + coff + w / 2, w / 2, h / 2, side_left, w, shift / 2, g_match.gain[2], g_match.off[2]);
 }
 }  // namespace
 
