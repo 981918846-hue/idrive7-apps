@@ -24,11 +24,6 @@
   },
   "components": [
     {
-      "id": "amn-iptv",
-      "kind": "tool",
-      "path": "native/amn-iptv"
-    },
-    {
       "id": "amn-sideview-cam",
       "kind": "tool",
       "path": "native/amn-sideview-cam"

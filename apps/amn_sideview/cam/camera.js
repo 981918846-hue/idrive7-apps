@@ -22,7 +22,7 @@ const fs = require('fs');
 
 const ICAM = 'de.bmw.infotainment.video.cameraproxy.ICAM2Proxy';
 const SOCK = process.env.SIDEVIEW_CAM_SOCK || '/dev/shm/amn-sideview-cam/ctl.sock';
-const VIEW = { left: 3, right: 4, front: 1 };
+const VIEW = { left: 3, right: 4, front: 1, rear: 2 };
 const viewOf = (w) => (w && w.indexOf('view:') === 0 ? Number(w.slice(5)) : VIEW[w]);   // probe: raw perspective numbers   // 0.3.1: front = the 360 system's front camera, without a signal
 const WIRE = { CLIENT_INDIRECT: 1, DR_STANDBY: 50, DR_ACTIVE: 51, MODE_MOSAIK: 50 };
 const RECONNECT_MS = 5000, ATTACH_RETRY_MS = 10000;
@@ -55,7 +55,7 @@ class Camera {
         this.cookieFile = o.cookieFile || null; this.staleDone = false;   // 0.4.0: the night look (black and white, bright highlights)
         this.px = null; this.pxErr = null; this.cookie = null; this.attaching = false; this.attachErr = null; this.attachAt = 0;
         this.state = null; this.ready = null; this.stream = null;          // the camera unit's currentState / cameraProxyState / streamInfo
-        this.want = null; this.asked = null; this.askErr = null;           // the side wanted, the one last asked of the unit
+        this.want = null; this.display = false; this.asked = null; this.askErr = null;           // the side wanted, the one last asked of the unit
         this.sock = null; this.sockUp = false; this.buf = ''; this.tool = null; this.toolAt = 0; this.sockErr = null;
         this.onAt = 0;
         this.askedAt = 0; this.askTries = 0; this.reclaimAt = 0;     // 0.5.2: the unit's confirmation of a view
@@ -63,7 +63,7 @@ class Camera {
 
     start() {
         this._connect();
-        this.timer = setInterval(() => { try { this._tick(); } catch (e) { this.log.warn('camera: tick ' + errText(e)); } }, 500);
+        this.timer = setInterval(() => { try { this._tick(); } catch (e) { this.log.warn('camera: tick ' + errText(e)); } }, 100);
         const sig = this.ctx.signals;
         if (!sig || !sig.watch) { this.pxErr = 'no SOME/IP in this app'; return; }
         sig.watch(ICAM, '1', {
@@ -85,10 +85,11 @@ class Camera {
     }
 
     /** side: 'left' | 'right' | null - called on every tick of the app. */
-    set(side) {
-        if (!this.enabled()) side = null;
-        if (side === this.want) return;
-        this.want = side;
+    set(side, display) {
+        if (!this.enabled()) { side = null; display = false; }
+        display = !!display && !!side;
+        if (side === this.want && display === this.display) return;
+        this.want = side; this.display = display; this.phaseAt = Date.now(); if (!side) this._send({ cmd: 'view', view: 'front' });
         this.log.info('camera: ' + (side ? 'want ' + side + ' (view ' + viewOf(side) + ')' : 'none'));
         this._cluster();
         if (side) this.onAt = Date.now();
@@ -130,9 +131,18 @@ class Camera {
     }
     /** The camera unit shows one of BMW's own camera screens (reversing, parking): hands off. */
     parking() { const v = this.stateRaw; return !!(v && typeof v === 'object' && PARKING.test(String(enumName(v.application)))); }
+    /* 1.1.0 fusion: while a side is shown, alternate side (450 ms) and rear (300 ms) requests;
+       the native tool caches both and composites side + rear with a feathered seam. */
+    _effective() {
+        if ((this.want === 'left' || this.want === 'right') && this.display) {
+            const t = (Date.now() - (this.phaseAt || 0)) % 750;
+            return t < 450 ? this.want : 'rear';
+        }
+        return this.want;
+    }
     _ask() {
         if (this.cookie === null || this.asking) return;
-        const want = this.parking() ? null : this.want;
+        const want = this.parking() ? null : this._effective();
         if (want === this.asked) return;
         // standby only after a side was asked: nothing is sent at start, and nothing while BMW's camera screen has the unit
         if (!want && (this.asked === undefined || this.asked === null || this.parking())) { this.asked = null; return; }
@@ -141,9 +151,9 @@ class Camera {
         const st = (a, m) => ({ cookie: this.cookie, desiredState: { application: a, mode: m, perspective: view } });
         this.asking = true;
         this._call('changeState', st(app, 'MODE_MOSAIK'), st(WIRE[app], WIRE.MODE_MOSAIK)).then(() => {
-            this.asking = false; this.asked = want; this.askErr = null; this.askedAt = Date.now();
+            this.asking = false; this.asked = want; this.askErr = null; this.askedAt = Date.now(); this._send({ cmd: 'view', view: want || 'front', side: this.want || '' });
             this.log.info('camera: asked ' + app + ' / MODE_MOSAIK / ' + view);
-            if (this.want !== want) this._ask();
+            if (this._effective() !== want) this._ask();
         }, (e) => {
             this.asking = false; this.askErr = errText(e);
             this.log.warn('camera: changeState ' + this.askErr);
@@ -154,13 +164,13 @@ class Camera {
         const v = this.stateRaw;
         if (!v || typeof v !== 'object') return false;
         const p = Number(v.perspective);
-        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && (p === 1 || p === 3 || p === 4 || (this.want && this.want.indexOf('view:') === 0 && p === viewOf(this.want)));
+        return /^(DR_ACTIVE|51)$/.test(String(enumName(v.application))) && (p === 1 || p === 2 || p === 3 || p === 4 || (this.want && this.want.indexOf('view:') === 0 && p === viewOf(this.want)));
     }
     /** 0.5.4: the cluster picture on while a side is wanted and the unit shows one of our views (off after MISMATCH_MS
      *  of anything else, so a switch between our views never blanks it). */
     _cluster() {
         const now = Date.now();
-        let on = !!this.want && !this.parking();
+        let on = !!this.want && this.display && !this.parking();
         if (on) {
             if (this._ours()) this.mismatchAt = 0;
             else if (!this.mismatchAt) this.mismatchAt = now;

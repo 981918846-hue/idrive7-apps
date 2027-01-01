@@ -84,6 +84,10 @@ namespace woc {
  * each picture in place before it is packed for the cluster; off by default. */
 void set_night_look(bool on);
 bool night_look();
+/* 1.1.0 fusion (amn-sideview-cam): JS tags the view it asked the camera unit for
+ * (left|right|rear|front, side = signalled side); frames are cached per class and
+ * side + rear are composited with a feathered seam. */
+void set_view_tag(const char *view, const char *side);
 
 using crk::Spread;
 

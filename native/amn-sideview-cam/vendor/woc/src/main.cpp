@@ -122,6 +122,10 @@ public:
         } else if (cmd == "look" && on != msg.end() && (on->second == "0" || on->second == "1")) {
             set_night_look(on->second == "1");   /* amn-sideview-cam */
             log_info("look: %s", on->second == "1" ? "night" : "normal");
+        } else if (cmd == "view") {
+            auto vw = msg.find("view"), sd = msg.find("side");
+            set_view_tag(vw != msg.end() ? vw->second.c_str() : "front",
+                         sd != msg.end() ? sd->second.c_str() : "");
         } else if (cmd == "cluster" && on != msg.end() && (on->second == "0" || on->second == "1")) {
             feeds_->set_cluster(on->second == "1");
         } else if (cmd == "hud" && (on != msg.end() || pct != msg.end() || hx != msg.end() || hy != msg.end() ||

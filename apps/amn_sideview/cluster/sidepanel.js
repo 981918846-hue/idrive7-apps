@@ -81,7 +81,7 @@ class SidePanel {
 
     _apply() {
         if (!this.cr || !this.ready || !this.side) return;
-        const g = this.badge ? { x: this.side === 'left' ? 24 : MAP_W - 24 - BW, y: BY, w: BW, h: BH } : { x: PX, y: PY, w: PW, h: PH };
+        const g = this.badge ? { x: 0, y: 0, w: MAP_W, h: MAP_H } : { x: PX, y: PY, w: PW, h: PH };
         if (this.ref && this.badge && this.geomX !== g.x) { try { this.cr.drop(this.ref); } catch (e) { /* gone */ } this.ref = 0; this.drawn = null; }
         if (!this.ref) {
             const ref = this.cr.image({ target: TARGET, klass: KLASS, z: Z, exclusive: false, contend: true, visible: false,
